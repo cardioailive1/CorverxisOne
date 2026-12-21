@@ -604,6 +604,16 @@ async function buildSensorPayload() {
   }
 }
 
+// ── Error handler ─────────────────────────────────────────────────────────────
+// Without this, any error passed to next() becomes a bare "Internal Server
+// Error" and nothing is written to the Render logs.
+app.use((err, req, res, next) => {
+  console.error(`[error] ${req.method} ${req.originalUrl}:`, err && (err.stack || err.message || err));
+  if (res.headersSent) return next(err);
+  if (req.originalUrl.startsWith('/api/')) return res.status(500).json({ error: 'Internal server error' });
+  res.status(500).send('Internal Server Error');
+});
+
 // ── Start ─────────────────────────────────────────────────────────────────────
 server.listen(PORT, HOST, () => {
   const base = `http://${HOST}:${PORT}`;
