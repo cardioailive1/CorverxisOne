@@ -26,6 +26,17 @@ const { prisma }       = require('../prisma');
 
 const APP_URL = process.env.APP_URL || 'http://localhost:3000';
 
+function escapeHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
+// A provider's passport strategy is only registered (src/auth/oauth.js) when its
+// client-id env var is set. Calling passport.authenticate() for an unregistered
+// strategy throws "Unknown authentication strategy", which Express turns into a
+// bare "Internal Server Error".
+const PROVIDER_ENV = { google: 'GOOGLE_CLIENT_ID', github: 'GITHUB_CLIENT_ID', microsoft: 'AZURE_AD_CLIENT_ID' };
+const isConfigured = (provider) => !!process.env[PROVIDER_ENV[provider]];
+
 // ── HTML pages ────────────────────────────────────────────────────────────────
 // These are inline HTML for simplicity — in production these could be React pages
 function page(title, body) {
@@ -100,7 +111,13 @@ router.get('/signin', (req, res) => {
   if (process.env.GITHUB_CLIENT_ID)  providers.push({ id: 'github',    label: 'Continue with GitHub',    icon: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/></svg>' });
   if (process.env.AZURE_AD_CLIENT_ID) providers.push({ id: 'microsoft', label: 'Continue with Microsoft', icon: '<svg viewBox="0 0 23 23" width="18" height="18"><path fill="#f3f3f3" d="M0 0h23v23H0z"/><path fill="#f35325" d="M1 1h10v10H1z"/><path fill="#81bc06" d="M12 1h10v10H12z"/><path fill="#05a6f0" d="M1 12h10v10H1z"/><path fill="#ffba08" d="M12 12h10v10H12z"/></svg>' });
 
-  const error = req.query.error ? `<div class="err">${req.query.error === 'pending' ? 'Your account is awaiting approval.' : req.query.error === 'unregistered' ? 'Email not registered. Please register first.' : 'Authentication failed. Please try again.'}</div>` : '';
+  const ERROR_TEXT = {
+    pending:       'Your account is awaiting approval.',
+    unregistered:  'Email not registered. Please register first.',
+    notconfigured: 'That sign-in provider is not configured on this deployment. Use another provider or contact your administrator.',
+    server:        'Sign-in hit a server problem. Please try again; if it keeps happening, contact your administrator.',
+  };
+  const error = req.query.error ? `<div class="err">${ERROR_TEXT[req.query.error] || 'Authentication failed. Please try again.'}</div>` : '';
 
   res.send(page('Sign In', `
     <h1>Sign in to Corverxis</h1>
@@ -203,37 +220,62 @@ router.get('/pending', (req, res) => {
 router.get('/error', (req, res) => {
   res.send(page('Authentication Error', `
     <h1>Authentication Error</h1>
-    <p>${req.query.message || 'Something went wrong during sign in. Please try again.'}</p>
+    <p>${escapeHtml(req.query.message) || 'Something went wrong during sign in. Please try again.'}</p>
     <a href="/auth/signin" class="btn">Back to Sign In</a>
   `));
 });
 
 // ── OAuth initiation routes ───────────────────────────────────────────────────
-router.get('/google',    passport.authenticate('google',    { scope: ['openid', 'email', 'profile'] }));
-router.get('/github',    passport.authenticate('github',    { scope: ['user:email'] }));
-router.get('/microsoft', passport.authenticate('microsoft', { scope: ['openid', 'email', 'profile'] }));
+function startOAuth(provider, scope) {
+  return (req, res, next) => {
+    if (!isConfigured(provider)) {
+      console.error(`[auth] /auth/${provider} requested but ${PROVIDER_ENV[provider]} is not set`);
+      return res.redirect('/auth/signin?error=notconfigured');
+    }
+    return passport.authenticate(provider, { scope })(req, res, next);
+  };
+}
+router.get('/google',    startOAuth('google',    ['openid', 'email', 'profile']));
+router.get('/github',    startOAuth('github',    ['user:email']));
+router.get('/microsoft', startOAuth('microsoft', ['openid', 'email', 'profile']));
 
 // ── OAuth callback routes ─────────────────────────────────────────────────────
 function handleCallback(provider) {
   return [
-    passport.authenticate(provider, { session: false, failureRedirect: '/auth/signin?error=failed' }),
-    async (req, res) => {
-      const user = req.user;
+    // Custom callback so provider/DB errors are logged and shown as a sign-in
+    // message instead of falling through to Express's opaque 500.
+    (req, res, next) => {
+      if (!isConfigured(provider)) return res.redirect('/auth/signin?error=notconfigured');
+      passport.authenticate(provider, { session: false }, (err, user) => {
+        if (err) {
+          console.error(`[auth] ${provider} callback error:`, err && (err.stack || err.message || err));
+          return res.redirect('/auth/signin?error=server');
+        }
+        if (!user) return res.redirect('/auth/signin?error=failed');
+        req.user = user;
+        next();
+      })(req, res, next);
+    },
+    (req, res) => {
+      try {
+        const user = req.user;
 
-      // Unregistered — email not in DB
-      if (user?.__unregistered) {
-        return res.redirect(`/auth/register?email=${encodeURIComponent(user.email)}&name=${encodeURIComponent(user.name || '')}`);
+        // Unregistered — email not in DB
+        if (user.__unregistered) {
+          return res.redirect(`/auth/register?email=${encodeURIComponent(user.email)}&name=${encodeURIComponent(user.name || '')}`);
+        }
+
+        // Not approved
+        if (!user.approved) return res.redirect('/auth/pending');
+
+        // All good — set JWT cookie and go to platform
+        setSessionCookie(res, user);
+        res.redirect('/');
+      } catch (e) {
+        console.error(`[auth] ${provider} session setup failed:`, e.stack || e.message);
+        res.redirect('/auth/signin?error=server');
       }
-
-      if (!user) return res.redirect('/auth/signin?error=failed');
-
-      // Not approved
-      if (!user.approved) return res.redirect('/auth/pending');
-
-      // All good — set JWT cookie and go to platform
-      setSessionCookie(res, user);
-      res.redirect('/');
-    }
+    },
   ];
 }
 
